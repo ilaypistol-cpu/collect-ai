@@ -54,6 +54,7 @@ T = {
     "channel_label": "ערוצי שליחה:" if is_he else "Dispatch Channels:",
     "channels": ["WhatsApp + Email", "WhatsApp Only", "Email Only"],
     "manager_phone": "וואטסאפ מנהל להתראות חריגים:" if is_he else "Manager WhatsApp (Escalations):",
+    "manager_email": "אימייל מנהל להתראות חריגים:" if is_he else "Manager Email (Escalations):",
     "erp_header": "🧾 חיבור API לחשבונית ירוקה (Morning)" if is_he else "🧾 Morning (Green Invoice) Live API",
     "erp_id": "Morning API Key ID:",
     "erp_secret": "Morning API Secret:",
@@ -138,6 +139,7 @@ with st.sidebar:
     is_autopilot = (op_mode == T["modes"][1])
     channel_choice = st.selectbox(T["channel_label"], T["channels"])
     mgr_phone = st.text_input(T["manager_phone"], placeholder="0501234567")
+    mgr_email = st.text_input(T["manager_email"], placeholder="manager@agency.com")
     st.divider()
     st.header(T["erp_header"])
     morning_id = st.text_input(T["erp_id"], placeholder="Morning API Key ID...")
@@ -335,23 +337,58 @@ for i, inv in enumerate(invoices):
                 ]
                 chosen = st.selectbox("", replies, key=f"rep_{lang}_{i}", label_visibility="collapsed")
                 if chosen == replies[1]:
-                    st.success("💰 הסוכן ענה אוטומטית עם לינק לסליקה מהירה!" if is_he else "💰 Agent auto-replied with direct payment link!")
+                    pay_msg = (
+                        f"היי {inv['contact']}, תודה רבה על המענה המהיר! 🙏\n"
+                        f"מצורפים פרטי החשבונית לתשלום:\n"
+                        f"• מספר חשבונית: {inv_id}\n"
+                        f"• שירות: {inv['service']}\n"
+                        f"• סכום לתשלום: ₪{inv['amount']:,.0f}\n"
+                        f"• קישור מהיר לתשלום: https://pay.greeninvoice.co.il/demo-{inv_id}\n\n"
+                        f"תודה והמשך יום מעולה!"
+                        if is_he else
+                        f"Hi {inv['contact']}, thanks for the quick update! 🙏\n"
+                        f"Here are your invoice details for payment:\n"
+                        f"• Invoice: {inv_id} ({inv['service']})\n"
+                        f"• Amount due: ${inv['amount']:,.0f}\n"
+                        f"• Quick payment link: https://pay.greeninvoice.co.il/demo-{inv_id}\n\n"
+                        f"Thanks again!"
+                    )
+                    res_list = dispatch_multi_channel(inv, phone_input, email_input, pay_msg)
+                    st.session_state.invoice_states[inv_id] = "paid_link_sent"
+                    st.session_state.sent_log.append({
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Invoice": inv_id,
+                        "Client": inv["client"],
+                        "Channel": "Auto-Reply (Email/WA)",
+                        "Action": "Sent Invoice & Payment Link",
+                        "Mode": op_mode
+                    })
+                    st.rerun()
                 elif chosen == replies[2]:
                     st.session_state.invoice_states[inv_id] = "paused"
                     st.session_state.sent_log.append({
                         "Time": datetime.now().strftime("%H:%M:%S"),
                         "Invoice": inv_id,
                         "Client": inv["client"],
-                        "Channel": "Webhook",
-                        "Action": "DISPUTE DETECTED -> Paused & Escalated",
+                        "Channel": "Webhook Escalation",
+                        "Action": "DISPUTE DETECTED -> Paused & Alerted Manager",
                         "Mode": op_mode
                     })
+                    alert_txt = (
+                        f"🚨 התראת סוכן גבייה: הלקוח {inv['contact']} ({inv['client']}) עצר תשלום על חשבונית {inv_id} (₪{inv['amount']:,.0f}) בגלל טענה על תוצאות הקמפיין. הגבייה הוקפאה אוטומטית לטיפולך האישי."
+                        if is_he else
+                        f"🚨 CollectAI Escalation: {inv['contact']} ({inv['client']}) paused payment on invoice {inv_id} (${inv['amount']:,.0f}) due to a campaign dispute. Collection locked for your review."
+                    )
                     if mgr_phone and green_token:
-                        alert_txt = f"🚨 התראת סוכן גבייה: הלקוח {inv['contact']} ({inv['client']}) עצר תשלום על חשבונית {inv_id} בגלל טענה על הקמפיין. הגבייה הוקפאה לטיפולך."
                         send_background_whatsapp(green_url, green_id, green_token, mgr_phone, alert_txt)
+                    if mgr_email and smtp_user and smtp_pass:
+                        alert_subj = f"🚨 התראת גבייה דחופה: תלונת לקוח ({inv['client']} - {inv_id})" if is_he else f"🚨 Urgent Collection Escalation: {inv['client']} ({inv_id})"
+                        send_background_email(smtp_user, smtp_pass, mgr_email, alert_subj, alert_txt)
                     st.rerun()
+            elif state == "paid_link_sent":
+                st.success("💰 הסוכן שלח אוטומטית ללקוח מייל/וואטסאפ עם פרטי החשבונית ולינק לתשלום!" if is_he else "💰 Agent auto-sent invoice & payment link via Email/WhatsApp!")
             elif state == "paused":
-                st.warning("🔒 הסוכן נעול כרגע ולא ישלח הודעות נוספות עד שהמנהל ישחרר את ההקפאה." if is_he else "🔒 Agent locked — zero automated messages will be sent until manager resumes.")
+                st.warning("🔒 הסוכן נעול והתראה נשלחה למנהל (במייל ובוואטסאפ) עד לשחרור ההקפאה." if is_he else "🔒 Agent locked & manager alerted via Email/WhatsApp until resumed.")
 
 if st.session_state.sent_log:
     st.divider()
