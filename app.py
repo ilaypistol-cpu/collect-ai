@@ -191,4 +191,222 @@ def send_background_email(user, app_pass, to_email, subject, body, rtl=False):
     clean_pass = app_pass.replace(" ", "").strip()
     clean_user = user.strip()
     try:
-        msg
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = clean_user
+        msg["To"] = to_email.strip()
+
+        direction = "rtl" if rtl else "ltr"
+        align = "right" if rtl else "left"
+        html_body = body.replace("\n", "<br>")
+        html_content = f"""
+        <div dir="{direction}" style="direction: {direction}; text-align: {align}; font-family: Arial, sans-serif; font-size: 15px; line-height: 1.6;">
+            {html_body}
+        </div>
+        """
+
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_content, "html", "utf-8"))
+
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(clean_user, clean_pass)
+            server.send_message(msg)
+        return True, "Email sent"
+    except Exception as e:
+        return False, str(e)
+
+def dispatch_multi_channel(inv, phone_val, email_val, msg_text):
+    results = []
+    if "WhatsApp" in channel_choice:
+        ok, info = send_background_whatsapp(green_url, green_id, green_token, phone_val, msg_text)
+        results.append(("WhatsApp", ok, info))
+    if "Email" in channel_choice:
+        subj = f"תזכורת לגבי חשבונית {inv['id']} - {inv['client']}" if is_he else f"Friendly reminder: Invoice {inv['id']} - {inv['client']}"
+        ok, info = send_background_email(smtp_user, smtp_pass, email_val, subj, msg_text, rtl=is_he)
+        results.append(("Email", ok, info))
+    return results
+
+if st.session_state.morning_invoices is not None:
+    invoices = st.session_state.morning_invoices
+elif uploaded_file is not None:
+    df = pd.read_csv(uploaded_file)
+    invoices = df.to_dict(orient="records")
+else:
+    if is_he:
+        invoices = [
+            {"id": "INV-1042", "client": "רשת קפה אורבן", "contact": "דני", "phone": "0500000000", "email": "dani@urbancoffee.co.il", "amount": 6500, "days_late": 4, "service": "ניהול קמפיינים - נובמבר"},
+            {"id": "INV-1038", "client": "אלפא נדל״ן בע״מ", "contact": "רונית", "phone": "0520000000", "email": "ronit@alpha-re.co.il", "amount": 12000, "days_late": 16, "service": "ריטיינר שיווק 360"},
+        ]
+    else:
+        invoices = [
+            {"id": "INV-1042", "client": "Urban Coffee Group", "contact": "Daniel", "phone": "972500000000", "email": "daniel@urbancoffee.com", "amount": 4500, "days_late": 4, "service": "Paid Ads Management - Nov"},
+            {"id": "INV-1038", "client": "Alpha Real Estate LLC", "contact": "Sarah", "phone": "972520000000", "email": "sarah@alpharealestate.com", "amount": 8200, "days_late": 16, "service": "360 Growth Retainer"},
+        ]
+
+total_open = sum(inv["amount"] for inv in invoices)
+col1, col2, col3 = st.columns(3)
+col1.metric(T["metric_total"], f"{T['currency']}{total_open:,.0f}")
+col2.metric(T["metric_count"], f"{len(invoices)}")
+is_connected = bool(green_token or (smtp_user and smtp_pass))
+col3.metric(T["metric_status"], T["status_ready"] if is_connected else T["status_wait"])
+
+st.divider()
+
+def generate_ai_message(inv, selected_tone):
+    if api_key:
+        try:
+            client = OpenAI(api_key=api_key)
+            target_lang = "Hebrew" if is_he else "English"
+            prompt = f"Write a short, polite, human-sounding follow-up message in {target_lang} on behalf of a digital marketing agency to {inv['contact']} at {inv['client']} regarding invoice {inv['id']} for {T['currency']}{inv['amount']:,.0f} ({inv['service']}), which is {inv['days_late']} days overdue. Tone: {selected_tone}."
+            res = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": prompt}])
+            return res.choices[0].message.content.strip()
+        except Exception as e:
+            return f"AI Error: {e}"
+    if is_he:
+        return f"היי {inv['contact']}, מה נשמע? 🙂 תזכורת קטנה לגבי חשבונית {inv['id']} על סך ₪{inv['amount']:,.0f} ({inv['service']}) שעברה את מועד התשלום לפני {inv['days_late']} ימים. הכל תקין עם הקמפיינים והחשבונית או שצריך שאעביר שוב להנהלת חשבונות?"
+    return f"Hi {inv['contact']}, hope you're having a great week! 🙂 Quick friendly nudge regarding invoice {inv['id']} for ${inv['amount']:,.0f} ({inv['service']}), which is {inv['days_late']} days past due. Just wanted to check if everything looks good on your end?"
+
+if st.button(T["send_all"], type="primary"):
+    any_sent = False
+    for idx, inv in enumerate(invoices):
+        inv_id = inv["id"]
+        if st.session_state.invoice_states.get(inv_id, "open") in ["sent", "paused", "paid_link_sent"]:
+            continue
+        p_val = st.session_state.get(f"phone_{lang}_{idx}", inv["phone"])
+        e_val = st.session_state.get(f"email_{lang}_{idx}", inv.get("email", ""))
+        m_val = st.session_state.get(f"msg_{lang}_{idx}", generate_ai_message(inv, tone))
+        res_list = dispatch_multi_channel(inv, p_val, e_val, m_val)
+        for ch, ok, info in res_list:
+            if ok:
+                st.session_state.invoice_states[inv_id] = "sent"
+                st.session_state.sent_log.append({
+                    "Time": datetime.now().strftime("%H:%M:%S"),
+                    "Invoice": inv_id,
+                    "Client": inv["client"],
+                    "Channel": ch,
+                    "Action": "Dispatched",
+                    "Mode": op_mode
+                })
+                any_sent = True
+            else:
+                st.error(f"❌ {inv['client']} ({ch}): {info}")
+    if any_sent:
+        st.rerun()
+
+for i, inv in enumerate(invoices):
+    inv_id = inv["id"]
+    state = st.session_state.invoice_states.get(inv_id, "open")
+    with st.container(border=True):
+        c1, c2 = st.columns([2, 3])
+        with c1:
+            st.subheader(f"{inv['client']} ({inv_id})")
+            st.write(f"**{T['amount_lbl']}:** {T['currency']}{inv['amount']:,.0f} | **{T['late_lbl']}:** {inv['days_late']} {T['days_lbl']}")
+            phone_input = st.text_input(T["phone_lbl"], value=str(inv['phone']), key=f"phone_{lang}_{i}")
+            email_input = st.text_input(T["email_lbl"], value=str(inv.get('email', '')), key=f"email_{lang}_{i}")
+            if state in ["sent", "paid_link_sent"]:
+                st.success(T["already_sent"])
+            elif state == "paused":
+                st.error(T["paused_state"])
+                if st.button(T["resume_btn"], key=f"res_{lang}_{i}"):
+                    st.session_state.invoice_states[inv_id] = "open"
+                    st.session_state.sent_log.append({
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Invoice": inv_id,
+                        "Client": inv["client"],
+                        "Channel": "System",
+                        "Action": "Manager Resumed Collection",
+                        "Mode": op_mode
+                    })
+                    st.rerun()
+        with c2:
+            msg_text = st.text_area(T["msg_lbl"], value=generate_ai_message(inv, tone), key=f"msg_{lang}_{i}", height=110)
+            if state == "open" and not is_autopilot:
+                if st.button(f"{T['send_one']}{inv['contact']}", key=f"btn_{lang}_{i}"):
+                    res_list = dispatch_multi_channel(inv, phone_input, email_input, msg_text)
+                    for ch, ok, info in res_list:
+                        if ok:
+                            st.session_state.invoice_states[inv_id] = "sent"
+                            st.session_state.sent_log.append({
+                                "Time": datetime.now().strftime("%H:%M:%S"),
+                                "Invoice": inv_id,
+                                "Client": inv["client"],
+                                "Channel": ch,
+                                "Action": "Dispatched",
+                                "Mode": op_mode
+                            })
+                        else:
+                            st.error(f"❌ ({ch}) {info}")
+                    if st.session_state.invoice_states.get(inv_id) == "sent":
+                        st.rerun()
+            elif state == "open" and is_autopilot:
+                st.info("⚡ ממתין להפעלת סבב Auto-Pilot למעלה." if is_he else "⚡ Queued for autonomous Auto-Pilot cycle above.")
+
+            if state == "sent":
+                st.markdown(f"**{T['sim_title']}**")
+                replies = [
+                    "בחר תגובת לקוח..." if is_he else "Select simulated reply...",
+                    "אופס שכחתי! מעביר לכם היום" if is_he else "Oops forgot! Sending payment today",
+                    "יש לנו בעיה עם תוצאות הקמפיין החודש" if is_he else "We have an issue with campaign results this month"
+                ]
+                chosen = st.selectbox("", replies, key=f"rep_{lang}_{i}", label_visibility="collapsed")
+                if chosen == replies[1]:
+                    pay_msg = (
+                        f"היי {inv['contact']}, תודה רבה על המענה המהיר! 🙏\n"
+                        f"מצורפים פרטי החשבונית לתשלום:\n"
+                        f"• מספר חשבונית: {inv_id}\n"
+                        f"• שירות: {inv['service']}\n"
+                        f"• סכום לתשלום: ₪{inv['amount']:,.0f}\n"
+                        f"• קישור מהיר לתשלום: https://pay.greeninvoice.co.il/demo-{inv_id}\n\n"
+                        f"תודה והמשך יום מעולה!"
+                        if is_he else
+                        f"Hi {inv['contact']}, thanks for the quick update! 🙏\n"
+                        f"Here are your invoice details for payment:\n"
+                        f"• Invoice: {inv_id} ({inv['service']})\n"
+                        f"• Amount due: ${inv['amount']:,.0f}\n"
+                        f"• Quick payment link: https://pay.greeninvoice.co.il/demo-{inv_id}\n\n"
+                        f"Thanks again!"
+                    )
+                    res_list = dispatch_multi_channel(inv, phone_input, email_input, pay_msg)
+                    st.session_state.invoice_states[inv_id] = "paid_link_sent"
+                    st.session_state.sent_log.append({
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Invoice": inv_id,
+                        "Client": inv["client"],
+                        "Channel": "Auto-Reply (Email/WA)",
+                        "Action": "Sent Invoice & Payment Link",
+                        "Mode": op_mode
+                    })
+                    st.rerun()
+                elif chosen == replies[2]:
+                    st.session_state.invoice_states[inv_id] = "paused"
+                    st.session_state.sent_log.append({
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Invoice": inv_id,
+                        "Client": inv["client"],
+                        "Channel": "Webhook Escalation",
+                        "Action": "DISPUTE DETECTED -> Paused & Alerted Manager",
+                        "Mode": op_mode
+                    })
+                    alert_txt = (
+                        f"🚨 התראת סוכן גבייה: הלקוח {inv['contact']} ({inv['client']}) עצר תשלום על חשבונית {inv_id} (₪{inv['amount']:,.0f}) בגלל טענה על תוצאות הקמפיין. הגבייה הוקפאה אוטומטית לטיפולך האישי."
+                        if is_he else
+                        f"🚨 CollectAI Escalation: {inv['contact']} ({inv['client']}) paused payment on invoice {inv_id} (${inv['amount']:,.0f}) due to a campaign dispute. Collection locked for your review."
+                    )
+                    if mgr_phone and green_token:
+                        send_background_whatsapp(green_url, green_id, green_token, mgr_phone, alert_txt)
+                    if mgr_email and smtp_user and smtp_pass:
+                        alert_subj = f"🚨 התראת גבייה דחופה: תלונת לקוח ({inv['client']} - {inv_id})" if is_he else f"🚨 Urgent Collection Escalation: {inv['client']} ({inv_id})"
+                        send_background_email(smtp_user, smtp_pass, mgr_email, alert_subj, alert_txt, rtl=is_he)
+                    st.rerun()
+            elif state == "paid_link_sent":
+                st.success("💰 הסוכן שלח אוטומטית ללקוח מייל/וואטסאפ עם פרטי החשבונית ולינק לתשלום!" if is_he else "💰 Agent auto-sent invoice & payment link via Email/WhatsApp!")
+            elif state == "paused":
+                st.warning("🔒 הסוכן נעול והתראה נשלחה למנהל (במייל ובוואטסאפ) עד לשחרור ההקפאה." if is_he else "🔒 Agent locked & manager alerted via Email/WhatsApp until resumed.")
+
+if st.session_state.sent_log:
+    st.divider()
+    st.subheader(T["log_title"])
+    st.dataframe(pd.DataFrame(st.session_state.sent_log), use_container_width=True)
